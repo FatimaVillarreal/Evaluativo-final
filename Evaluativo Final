@@ -1,0 +1,489 @@
+const express = require('express');
+const cors = require('cors');
+const bodyParser = require('body-parser');
+const sql = require('mssql');
+
+const app = express();
+app.use(cors());
+app.use(bodyParser.json());
+
+// CONFIGURACIÓN DE TU DOCKER LOCAL
+const dbConfig = {
+    user: 'sa',
+    password: 'C0NTR453N1!4', 
+    server: '192.168.0.104', // Asegúrate de colocar la IP final validada 
+    database: 'arcade_db', 
+    port: 1433,
+    options: {
+        encrypt: false,
+        trustServerCertificate: true
+    }
+};
+
+let ultimoEscaneo = {
+    id_rfid: "--------",
+    usr: "Esperando...",
+    score: 0,
+    name_disp: "Ninguno",
+    activo: false
+};
+
+// 1. REGISTRAR PUNTOS Y CERRAR SESIÓN
+app.post('/api/puntuaciones', async (req, res) => {
+    const { name_disp, usr, score, id_rfid } = req.body;
+    
+    if(!ultimoEscaneo.activo) {
+        return res.status(400).json({ status: "error", message: "Nadie ha iniciado sesion." });
+    }
+
+    try {
+        let pool = await sql.connect(dbConfig);
+        let resultado = await pool.request()
+            .input('id_rfid', sql.VarChar, id_rfid)
+            .query(`SELECT SCORE FROM puntuaciones WHERE ID_RFID = @id_rfid`);
+
+        let nuevoTotal = score;
+
+        if (resultado.recordset.length > 0) {
+            let puntosActuales = resultado.recordset[0].SCORE;
+            nuevoTotal = puntosActuales + score;
+
+            await pool.request()
+                .input('nuevo_score', sql.Int, nuevoTotal)
+                .input('name_disp', sql.VarChar, name_disp)
+                .input('usr', sql.VarChar, usr)
+                .input('id_rfid', sql.VarChar, id_rfid)
+                .query(`UPDATE puntuaciones 
+                        SET SCORE = @nuevo_score, NAME_DISP = @name_disp, USR = @usr, LAST_GAME = GETDATE()
+                        WHERE ID_RFID = @id_rfid`);
+        } else {
+            await pool.request()
+                .input('name_disp', sql.VarChar, name_disp)
+                .input('usr', sql.VarChar, usr)
+                .input('score', sql.Int, score)
+                .input('id_rfid', sql.VarChar, id_rfid)
+                .query(`INSERT INTO puntuaciones (NAME_DISP, USR, SCORE, ID_RFID) 
+                        VALUES (@name_disp, @usr, @score, @id_rfid)`);
+        }
+
+        // CANDADO: Forzamos el reinicio vaciando el buzón al terminar el juego
+        ultimoEscaneo = {
+            id_rfid: "--------",
+            usr: "Esperando...",
+            score: 0,
+            name_disp: "Ninguno",
+            activo: false
+        };
+
+        res.status(200).json({ status: "success", action: resultado.recordset.length > 0 ? "update" : "insert", total_score: nuevoTotal });
+    } catch (err) {
+        console.error("[ERROR SQL POST]", err.message);
+        res.status(500).json({ status: "error", message: err.message });
+    }
+});
+
+// 2. ABRIR SESIÓN (Lectura ESP32)
+app.get('/api/puntuaciones/:rfid', async (req, res) => {
+    const rfidConsultado = req.params.rfid;
+    if(ultimoEscaneo.activo) {
+        return res.status(403).json({ error: "Maquina ocupada. Termine el juego actual." });
+    }
+
+    try {
+        let pool = await sql.connect(dbConfig);
+        let resultado = await pool.request()
+            .input('id_rfid', sql.VarChar, rfidConsultado)
+            .query(`SELECT SCORE, USR FROM puntuaciones WHERE ID_RFID = @id_rfid`);
+
+        if (resultado.recordset.length > 0) {
+            ultimoEscaneo = {
+                id_rfid: rfidConsultado,
+                usr: resultado.recordset[0].USR,
+                score: resultado.recordset[0].SCORE,
+                name_disp: "Arcade_Tecnova",
+                activo: true
+            };
+            res.status(200).json({ existe: true, score: resultado.recordset[0].SCORE, usr: resultado.recordset[0].USR });
+        } else {
+            ultimoEscaneo = {
+                id_rfid: rfidConsultado,
+                usr: `User_${rfidConsultado.substring(0,4)}`,
+                score: 0,
+                name_disp: "Arcade_Tecnova",
+                activo: true
+            };
+            res.status(200).json({ existe: false, score: 0, usr: `User_${rfidConsultado.substring(0,4)}` });
+        }
+    } catch (err) {
+        res.status(500).json({ error: err.message });
+    }
+});
+
+// 3. CONSULTA DESDE PYTHON (Motor Gráfico)
+app.get('/api/ultimo-movimiento', (req, res) => {
+    // Entregamos el estado sin vaciarlo, para que Python pueda mantener viva la sesión 
+    // hasta que decida mandar el POST para reportar la muerte.
+    res.status(200).json(ultimoEscaneo);
+});
+
+const PORT = 3000;
+app.listen(PORT, () => {
+    console.log(`Servidor Arcade Centralizado (Modo Python) corriendo en puerto ${PORT}`);
+});
+
+
+
+
+
+
+
+
+
+
+#include <SPI.h>
+#include <Adafruit_PN532.h>
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <ArduinoJson.h>
+
+const char* WIFI_SSID     = "35P32_T35T5E";
+const char* WIFI_PASSWORD = "9d81kusrtj";
+
+const char* SERVER_IP   = "192.168.0.104";
+const int   SERVER_PORT = 3000;
+
+#define PN532_SS  5
+Adafruit_PN532 nfc(PN532_SS);
+
+void conectarWiFi() {
+  WiFi.disconnect();
+  delay(100);
+  Serial.print("[WiFi] Conectando a ");
+  Serial.print(WIFI_SSID);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println("\n[WiFi] Conectado. IP: " + WiFi.localIP().toString());
+}
+
+String urlBase() {
+  return String("http://") + SERVER_IP + ":" + SERVER_PORT;
+}
+
+bool consultarJugador(const String& rfid, JsonDocument& playerData) {
+  if (WiFi.status() != WL_CONNECTED) conectarWiFi();
+
+  HTTPClient http;
+  String url = urlBase() + "/api/puntuaciones/" + rfid;
+  http.begin(url);
+  int code = http.GET();
+
+  if (code == 403) {
+      Serial.println("[ALERTA] Maquina ocupada. Ignorando tarjeta.");
+      http.end();
+      return false;
+  }
+
+  if (code != 200) {
+    Serial.printf("[HTTP] GET falló, código: %d\n", code);
+    http.end();
+    return false;
+  }
+
+  String payload = http.getString();
+  http.end();
+
+  deserializeJson(playerData, payload);
+  playerData["id_rfid"] = rfid;
+  bool existe = playerData["existe"].as<bool>();
+  
+  Serial.printf("[BD] Tarjeta %s. Puntaje acumulado: %d pts\n",
+                existe ? "ENCONTRADA" : "NUEVA",
+                playerData["score"].as<int>());
+  return true;
+}
+
+bool actualizarScore(const String& rfid, const String& usr, const String& nameDisp, int puntosSession) {
+  if (WiFi.status() != WL_CONNECTED) conectarWiFi();
+  HTTPClient http;
+  String url = urlBase() + "/api/puntuaciones";
+  http.begin(url);
+  http.addHeader("Content-Type", "application/json");
+
+  JsonDocument body;
+  body["id_rfid"]   = rfid;
+  body["usr"]       = usr;
+  body["name_disp"] = nameDisp;
+  body["score"]     = puntosSession;
+
+  String bodyStr;
+  serializeJson(body, bodyStr);
+  int code = http.POST(bodyStr);
+
+  if (code != 200) {
+    http.end();
+    return false;
+  }
+  
+  String resp = http.getString();
+  http.end();
+  JsonDocument respData;
+  deserializeJson(respData, resp);
+  Serial.printf("[BD] Score actualizado. Total global: %d pts\n", respData["total_score"].as<int>());
+  return true;
+}
+
+void enviarJugadorSerial(const String& rfid, const String& usr, int score, bool esNuevo) {
+  JsonDocument doc;
+  doc["id_rfid"]   = rfid;
+  doc["usr"]       = usr;
+  doc["name_disp"] = usr;
+  doc["score"]     = score;
+  doc["es_nuevo"]  = esNuevo;
+  String salida;
+  serializeJson(doc, salida);
+  Serial.println("PLAYER:" + salida);
+}
+
+int recibirScoreSerial(unsigned long timeoutMs = 300000UL) { 
+  unsigned long inicio = millis();
+  String linea = "";
+  Serial.println("[Serial] Esperando resultado del juego desde Python...");
+
+  while (millis() - inicio < timeoutMs) {
+    if (Serial.available()) {
+      char c = (char)Serial.read();
+      if (c == '\n') {
+        linea.trim();
+        if (linea.startsWith("SCORE:")) {
+          String jsonPart = linea.substring(6);
+          JsonDocument doc;
+          if (!deserializeJson(doc, jsonPart)) {
+            int puntos = doc["puntos"].as<int>();
+            return puntos;
+          }
+        }
+        linea = "";
+      } else {
+        linea += c;
+      }
+    }
+    delay(10);
+  }
+  return 0;
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+  nfc.begin();
+  if (!nfc.getFirmwareVersion()) {
+    while (1);
+  }
+  nfc.SAMConfig();
+  conectarWiFi();
+}
+
+void loop() {
+  uint8_t uid[7];
+  uint8_t uidLength;
+
+  if (!nfc.readPassiveTargetID(PN532_MIFARE_ISO14443A, uid, &uidLength, 1000)) return;
+
+  String rfid = "";
+  for (uint8_t i = 0; i < uidLength; i++) {
+    if (uid[i] < 0x10) rfid += "0";
+    rfid += String(uid[i], HEX);
+  }
+  rfid.toUpperCase();
+  
+  JsonDocument playerData;
+  if (!consultarJugador(rfid, playerData)) {
+    delay(2000);
+    return;
+  }
+
+  String usr      = playerData["usr"].as<String>();
+  int    score    = playerData["score"].as<int>();
+  bool   esNuevo  = !playerData["existe"].as<bool>();
+
+  enviarJugadorSerial(rfid, usr, score, esNuevo);
+  int puntosSession = recibirScoreSerial();
+
+  if (puntosSession > 0 || esNuevo) {
+    actualizarScore(rfid, usr, "Arcade_Tecnova", puntosSession);
+  }
+  delay(2000);
+}
+
+
+
+
+
+
+
+
+
+
+import pygame
+import serial
+import json
+import time
+import random
+import sys
+
+# ==========================================
+# CONFIGURACIÓN SERIAL
+# ==========================================
+# Cambia 'COM4' por el puerto exacto donde está conectada tu ESP32
+PUERTO_SERIAL = 'COM4'
+BAUDIOS = 115200
+
+# ==========================================
+# LÓGICA PRINCIPAL DEL BUCLE
+# ==========================================
+def main():
+    print(f"Iniciando launcher.py. Conectando al puerto {PUERTO_SERIAL}...")
+    try:
+        ser = serial.Serial(PUERTO_SERIAL, BAUDIOS, timeout=1)
+        time.sleep(2) # Pausa para estabilizar la conexión
+    except Exception as e:
+        print(f"Error critico: No se pudo abrir el puerto {PUERTO_SERIAL}. {e}")
+        sys.exit(1)
+
+    while True:
+        print("Esperando lectura de tarjeta RFID (Esperando 'PLAYER:')...")
+        jugador_data = esperar_jugador(ser)
+        
+        if jugador_data:
+            alias = jugador_data.get("usr", "Desconocido")
+            print(f"¡Tarjeta detectada! Iniciando partida para: {alias}")
+            
+            # Lanzar el juego y capturar los puntos
+            puntos_obtenidos = jugar_snake(alias)
+            
+            # Enviar los puntos de regreso a la ESP32
+            reportar_score(ser, puntos_obtenidos)
+            print("Partida terminada. Volviendo a la sala de espera...\n")
+
+def esperar_jugador(ser):
+    while True:
+        if ser.in_waiting > 0:
+            try:
+                linea = ser.readline().decode('utf-8').strip()
+                if linea.startswith("PLAYER:"):
+                    json_str = linea[7:] # Cortamos la etiqueta "PLAYER:"
+                    return json.loads(json_str)
+            except Exception as e:
+                print(f"Error al leer puerto serial: {e}")
+        time.sleep(0.1)
+
+def reportar_score(ser, puntos):
+    respuesta = {"puntos": puntos}
+    json_str = json.dumps(respuesta)
+    mensaje = f"SCORE:{json_str}\n"
+    ser.write(mensaje.encode('utf-8'))
+    print(f"Enviado a ESP32: {mensaje.strip()}")
+
+# ==========================================
+# MOTOR GRÁFICO (PYGAME)
+# ==========================================
+def jugar_snake(alias):
+    pygame.init()
+    
+    # Configuracion de pantalla
+    ANCHO, ALTO = 600, 600
+    TAMANO_BLOQUE = 20
+    pantalla = pygame.display.set_mode((ANCHO, ALTO))
+    pygame.display.set_caption(f"Arcade Tecnova - Jugador: {alias}")
+    reloj = pygame.time.Clock()
+    
+    # Colores
+    NEGRO = (10, 10, 15)
+    VERDE = (0, 255, 136)
+    ROJO = (255, 68, 102)
+    BLANCO = (255, 255, 255)
+    
+    # Variables de la serpiente (Usando listas y tuplas)
+    cabeza_x, cabeza_y = ANCHO // 2, ALTO // 2
+    cambio_x, cambio_y = TAMANO_BLOQUE, 0
+    cuerpo_serpiente = []
+    longitud_serpiente = 3
+    
+    # Comida
+    comida_x = round(random.randrange(0, ANCHO - TAMANO_BLOQUE) / TAMANO_BLOQUE) * TAMANO_BLOQUE
+    comida_y = round(random.randrange(0, ALTO - TAMANO_BLOQUE) / TAMANO_BLOQUE) * TAMANO_BLOQUE
+    
+    puntuacion = 0
+    jugando = True
+    
+    fuente = pygame.font.SysFont("courier", 24, bold=True)
+    
+    while jugando:
+        for evento in pygame.event.get():
+            if evento.type == pygame.QUIT:
+                jugando = False
+            if evento.type == pygame.KEYDOWN:
+                if evento.key == pygame.K_LEFT and cambio_x == 0:
+                    cambio_x = -TAMANO_BLOQUE
+                    cambio_y = 0
+                elif evento.key == pygame.K_RIGHT and cambio_x == 0:
+                    cambio_x = TAMANO_BLOQUE
+                    cambio_y = 0
+                elif evento.key == pygame.K_UP and cambio_y == 0:
+                    cambio_y = -TAMANO_BLOQUE
+                    cambio_x = 0
+                elif evento.key == pygame.K_DOWN and cambio_y == 0:
+                    cambio_y = TAMANO_BLOQUE
+                    cambio_x = 0
+                    
+        # Movimiento
+        cabeza_x += cambio_x
+        cabeza_y += cambio_y
+        
+        # Colision con los bordes
+        if cabeza_x >= ANCHO or cabeza_x < 0 or cabeza_y >= ALTO or cabeza_y < 0:
+            jugando = False
+            
+        pantalla.fill(NEGRO)
+        
+        # Dibujar comida
+        pygame.draw.rect(pantalla, ROJO, [comida_x, comida_y, TAMANO_BLOQUE, TAMANO_BLOQUE])
+        
+        # Mecanica del cuerpo
+        cabeza = [cabeza_x, cabeza_y]
+        cuerpo_serpiente.append(cabeza)
+        if len(cuerpo_serpiente) > longitud_serpiente:
+            del cuerpo_serpiente[0]
+            
+        # Colision consigo misma
+        for bloque in cuerpo_serpiente[:-1]:
+            if bloque == cabeza:
+                jugando = False
+                
+        # Dibujar serpiente
+        for bloque in cuerpo_serpiente:
+            pygame.draw.rect(pantalla, VERDE, [bloque[0], bloque[1], TAMANO_BLOQUE, TAMANO_BLOQUE])
+            
+        # Mostrar score
+        texto_score = fuente.render(f"Puntos: {puntuacion}", True, BLANCO)
+        pantalla.blit(texto_score, [10, 10])
+        
+        pygame.display.update()
+        
+        # Comer
+        if cabeza_x == comida_x and cabeza_y == comida_y:
+            comida_x = round(random.randrange(0, ANCHO - TAMANO_BLOQUE) / TAMANO_BLOQUE) * TAMANO_BLOQUE
+            comida_y = round(random.randrange(0, ALTO - TAMANO_BLOQUE) / TAMANO_BLOQUE) * TAMANO_BLOQUE
+            longitud_serpiente += 1
+            puntuacion += 10
+            
+        reloj.tick(15) # Velocidad del juego
+        
+    pygame.quit()
+    return puntuacion
+
+if __name__ == "__main__":
+    main()
